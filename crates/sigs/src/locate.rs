@@ -1444,11 +1444,16 @@ pub const LOCATORS: &[Locator] = &[
       name:     "character count",
       families: DESKTOP,
       run:      |ix| {
-         if ix.isa == crate::index::Isa::Aarch64 {
-            Ok("arm64 not supported yet".to_owned())
-         } else {
-            char_count::char_count(ix).map(|found| format!("{found:x?}"))
+         let arm64 = ix.isa == crate::index::Isa::Aarch64;
+         if arm64 && ix.image.format != phoenix_hook::image::Format::MachO {
+            return Ok("arm64 on macOS only".to_owned());
          }
+         let found = char_count::char_count(ix)?;
+         hookable(ix, found.state)?;
+         if arm64 {
+            hookable(ix, found.formatter)?;
+         }
+         Ok(format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]

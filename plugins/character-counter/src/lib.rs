@@ -23,10 +23,10 @@ thread_local! {
 struct CharacterCounter;
 
 #[sunbird_sdk::plugin(
-   platform: ["windows-x86_64", "linux-x86_64", "macos-x86_64"],
+   platform: ["windows-x86_64", "linux-x86_64", "macos"],
    grants: [],
    description: "Always shows the message box's character count as used/limit (Desktop)",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "ganondorofu",
    tags: Hook,
 )]

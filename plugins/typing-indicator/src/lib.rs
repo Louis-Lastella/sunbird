@@ -91,10 +91,10 @@ fn prune(channel_id: u64, user_id: Option<u64>) {
 struct TypingIndicator;
 
 #[sunbird_sdk::plugin(
-   platform: "windows",
+   platform: ["windows", "macos-aarch64"],
    grants: [gateway],
-   description: "Shows a typing icon at the end of a channel's row in the channel list while someone types in it (Desktop Phoenix on Windows)",
-   version: "1.0.0",
+   description: "Shows a typing icon at the end of a channel's row in the channel list while someone types in it (Desktop Phoenix on Windows and Apple silicon Macs)",
+   version: "1.0.1",
    author: "mantikafasi",
 )]
 impl Plugin for TypingIndicator {
