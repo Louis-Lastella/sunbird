@@ -18,8 +18,8 @@ use crate::{
    index::{
       Func,
       Index,
-      Isa,
       Op,
+      Reg,
       Step,
       Value,
    },
@@ -40,15 +40,17 @@ const DIGITS: u64 = 0x13;
 /// `fn(out, ptr, len, limit) -> out`, and the call writing the count's digits.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CharCount {
-   pub state:  usize,
-   pub always: usize,
+   pub state:     usize,
+   pub always:    usize,
    /// Byte offsets in the count of the characters left, the limit and the
    /// text's length.
-   pub left:   usize,
-   pub limit:  usize,
-   pub used:   usize,
+   pub left:      usize,
+   pub limit:     usize,
+   pub used:      usize,
+   /// The function every call in `digits` reaches.
+   pub formatter: usize,
    /// One call per count element, every one to the same formatter.
-   pub digits: Vec<usize>,
+   pub digits:    Vec<usize>,
 }
 
 /// Where a count keeps its words, as [`CharCount`]'s offsets.
@@ -60,12 +62,9 @@ struct Layout {
 }
 
 pub fn char_count(ix: &Index<'_>) -> Found<CharCount> {
-   if ix.isa == Isa::Aarch64 {
-      return Err("arm64 not supported yet".to_owned());
-   }
-   let limit = ix.isa.arg(3).ok_or("no fourth argument register")?;
+   let limit = ix.isa.slot_arg(2).ok_or("no limit argument register")?;
    // From 2.0.101652 a few siblings compare the length with 2001 too; only the
-   // state compares the limit, the fourth argument kept in a register.
+   // state compares the limit, the argument after the text kept in a register.
    let states = ix.heads(STATE_REACH, |steps| {
       let kept: Vec<_> = steps
          .iter()
@@ -93,9 +92,11 @@ pub fn char_count(ix: &Index<'_>) -> Found<CharCount> {
    for element in ix.literal(b"length-count").iter() {
       let steps = element.steps();
       sites.extend(steps.iter().enumerate().filter_map(|(at, step)| {
-         let Op::Call(target) = step.op else {
+         if !matches!(step.op, Op::Call(_)) {
             return None;
-         };
+         }
+         // Large arm64 images reach the formatter through branch islands.
+         let target = element.callee(step)?;
          steps[at.saturating_sub(3)..at]
             .iter()
             .any(|before| matches!(before.op, Op::Imm { reg, value: DIGITS } if reg == third))
@@ -104,7 +105,7 @@ pub fn char_count(ix: &Index<'_>) -> Found<CharCount> {
    }
    sites.sort_unstable();
    sites.dedup();
-   crate::only(
+   let formatter = crate::only(
       sites.iter().map(|&(target, _)| target).collect(),
       "character count digits formatter",
    )?;
@@ -115,6 +116,7 @@ pub fn char_count(ix: &Index<'_>) -> Found<CharCount> {
       left: layout.left,
       limit: layout.limit,
       used: layout.used,
+      formatter,
       digits,
    })
 }
@@ -127,20 +129,27 @@ fn always_for(ix: &Index<'_>, state: &Func<'_>) -> Option<(usize, Layout)> {
       .funcs(ix.call_sites(length))
       .iter()
       .filter(|func| func.start != state.start && func.size() <= MOST && func.calls() == [length])
-      .filter_map(|func| Some((func.start, layout(ix, &func.steps())?)))
+      .filter_map(|func| {
+         let steps = func.steps();
+         // Another small sibling branches to return `None` far from the limit.
+         if steps.iter().any(|step| matches!(step.op, Op::Branch(_))) {
+            return None;
+         }
+         Some((func.start, layout(ix, &steps)?))
+      })
       .collect();
    (siblings.len() == 1).then(|| siblings[0])
 }
 
 /// The count's layout from the sibling's stores after the length call: the
-/// length comes back in the return register, the limit is the fourth argument
-/// kept across the call, and the characters left is the one other word.
+/// length comes back in the return register, the limit is the argument after
+/// the text kept across the call, and the characters left is the one other
+/// word. arm64 stores words in pairs and the tag from a register.
 fn layout(ix: &Index<'_>, steps: &[Step]) -> Option<Layout> {
    let call = steps
       .iter()
       .position(|step| matches!(step.op, Op::Call(_)))?;
-   let kept = |arg: usize| {
-      let arg = ix.isa.arg(arg)?;
+   let kept = |arg: Reg| {
       steps[..call].iter().find_map(|step| {
          match step.op {
             Op::Move { dst, src } if src == arg => Some(dst),
@@ -148,30 +157,60 @@ fn layout(ix: &Index<'_>, steps: &[Step]) -> Option<Layout> {
          }
       })
    };
-   let (out, limit_reg) = (kept(0)?, kept(3)?);
+   let (out, limit_reg) = (kept(ix.isa.slot()?)?, kept(ix.isa.slot_arg(2)?)?);
    let ret = ix.isa.ret();
    let mut tagged = false;
    let (mut left, mut limit, mut used) = (Vec::new(), Vec::new(), Vec::new());
+   // The constant each register holds since its last write.
+   let mut held = [None::<u64>; 32];
    for step in &steps[call + 1..] {
-      let Op::Store {
-         value,
-         base,
-         offset,
-         size: 8,
-      } = step.op
-      else {
-         continue;
+      let (words, base, offset) = match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size: 8,
+         } => ([Some(value), None], base, offset),
+         Op::StorePair {
+            values: [first, second],
+            base,
+            offset,
+            size: 8,
+         } => {
+            (
+               [Some(Value::Reg(first)), Some(Value::Reg(second))],
+               base,
+               offset,
+            )
+         },
+         op => {
+            for (reg, value) in held.iter_mut().enumerate() {
+               if step.writes & 1 << reg != 0 {
+                  *value = None;
+               }
+            }
+            if let Op::Imm { reg, value } = op {
+               held[usize::from(reg)] = Some(value);
+            }
+            continue;
+         },
       };
       if base != out {
          continue;
       }
       let offset = usize::try_from(offset).ok()?;
-      match value {
-         Value::Imm(1) if offset == 0 => tagged = true,
-         Value::Reg(reg) if reg == ret => used.push(offset),
-         Value::Reg(reg) if reg == limit_reg => limit.push(offset),
-         Value::Reg(_) => left.push(offset),
-         Value::Imm(_) => {},
+      for (value, offset) in words.into_iter().flatten().zip([offset, offset + 8]) {
+         let value = match value {
+            Value::Reg(reg) => held[usize::from(reg)].map_or(value, Value::Imm),
+            Value::Imm(_) => value,
+         };
+         match value {
+            Value::Imm(1) if offset == 0 => tagged = true,
+            Value::Reg(reg) if reg == ret => used.push(offset),
+            Value::Reg(reg) if reg == limit_reg => limit.push(offset),
+            Value::Reg(_) => left.push(offset),
+            Value::Imm(_) => {},
+         }
       }
    }
    match (tagged, &left[..], &limit[..], &used[..]) {

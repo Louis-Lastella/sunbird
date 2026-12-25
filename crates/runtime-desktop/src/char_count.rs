@@ -8,6 +8,9 @@
 //! digits then writes what the decorators drew for `limit << 32 | length` in
 //! place of the characters left, while the text is within the limit; over it
 //! Discord's own negative count stays.
+//!
+//! arm64 has no call-site hook, so there the formatter's entry is hooked and
+//! only calls returning into a count's element are changed.
 
 use std::{
    cell::RefCell,
@@ -75,18 +78,40 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   // SAFETY: `always` is a function in the image with `CountFn`'s ABI.
-   let always = unsafe { std::mem::transmute::<usize, CountFn>(found.always) };
+   let always = match crate::sret_wrap(found.always) {
+      Ok(always) => always,
+      Err(err) => {
+         log::warn!("char count: {err}");
+         return;
+      },
+   };
+   // SAFETY: `always` is a function in the image with `CountFn`'s ABI, behind
+   // an sret thunk on arm64.
+   let always = unsafe { std::mem::transmute::<usize, CountFn>(always) };
    let _ = ALWAYS.set(always);
    let _ = WORDS.set([found.left, found.limit, found.used]);
    let detour = state_detour as *const () as usize;
    // SAFETY: runs before Discord's threads; `detour` matches the state's ABI.
    let Some(orig) =
-      (unsafe { crate::hook::<CountFn>(image, found.state, detour, "char count state") })
+      (unsafe { crate::hook_sret::<CountFn>(image, found.state, detour, "char count state") })
    else {
       return;
    };
    let _ = STATE.set(orig);
+   #[cfg(arm64_desktop)]
+   arm64::hook_digits(image, &found);
+   #[cfg(x86_desktop)]
+   hook_digits(image, &found);
+   log::info!(
+      "char count: hooked state @ {:#x}, always @ {:#x}, digits @ {:x?}",
+      found.state,
+      found.always,
+      found.digits
+   );
+}
+
+#[cfg(x86_desktop)]
+fn hook_digits(image: &Image<'static>, found: &char_count::CharCount) {
    let detour = digits_detour as *const () as usize;
    for &site in &found.digits {
       // SAFETY: runs before Discord's threads; `detour` takes the formatter's
@@ -98,12 +123,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          let _ = DIGITS.set(orig);
       }
    }
-   log::info!(
-      "char count: hooked state @ {:#x}, always @ {:#x}, digits @ {:x?}",
-      found.state,
-      found.always,
-      found.digits
-   );
 }
 
 /// Forgets what was drawn, after a decorator came, went or asked to redraw.
@@ -192,4 +211,51 @@ unsafe fn digits_detour(value: u64, buf: *mut u8, cap: usize) -> Digits {
    });
    // SAFETY: forwards the formatter's own arguments.
    text.unwrap_or_else(|| unsafe { DIGITS.wait()(value, buf, cap) })
+}
+
+#[cfg(arm64_desktop)]
+mod arm64 {
+   use std::sync::OnceLock;
+
+   use phoenix_hook::image::Image;
+   use phoenix_sigs::locate::char_count::CharCount;
+
+   use super::{
+      DIGITS,
+      Digits,
+      DigitsFn,
+      digits_detour,
+   };
+
+   /// Where the count elements' formatter calls return to.
+   static RETURNS: OnceLock<Vec<usize>> = OnceLock::new();
+
+   /// Hooks the formatter's entry, acting only on the count elements' calls.
+   pub fn hook_digits(image: &Image<'static>, found: &CharCount) {
+      let _ = RETURNS.set(found.digits.iter().map(|site| site + 4).collect());
+      let detour = entry as *const () as usize;
+      // SAFETY: runs before Discord's threads; `entry` keeps the formatter's
+      // arguments and `from_entry` returns its pair the same way.
+      if let Some(orig) =
+         unsafe { crate::hook::<DigitsFn>(image, found.formatter, detour, "char count digits") }
+      {
+         let _ = DIGITS.set(orig);
+      }
+   }
+
+   /// Hands [`from_entry`] the caller's return address after the formatter's
+   /// three arguments.
+   #[unsafe(naked)]
+   extern "C" fn entry() {
+      core::arch::naked_asm!("mov x3, x30", "b {detour}", detour = sym from_entry);
+   }
+
+   unsafe extern "C" fn from_entry(value: u64, buf: *mut u8, cap: usize, ret: usize) -> Digits {
+      if RETURNS.get().is_some_and(|returns| returns.contains(&ret)) {
+         // SAFETY: forwards the formatter's own arguments.
+         return unsafe { digits_detour(value, buf, cap) };
+      }
+      // SAFETY: as above.
+      unsafe { DIGITS.wait()(value, buf, cap) }
+   }
 }
